@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# camlink: cut or restore archserver's link to the room camera, on command.
+#
+#   camlink off      stop + disable every unit that uses the camera, and drop all packets
+#                    from this machine to the camera's IP (own nftables table)
+#   camlink on       undo exactly what `off` did
+#   camlink status   units, firewall block, and whether the camera answers
+#   camlink off --dry-run / on --dry-run   print what would happen
+#
+# Exit codes: 0 ok, 1 a step failed, 2 usage.
+set -uo pipefail
+
+CONF=${CAMLINK_CONFIG:-$HOME/.config/camlink/config}
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/camlink
+STATE=$STATE_DIR/units-before-off
+TABLE=${CAMLINK_TABLE:-camlink}   # own nftables table: never touches anyone else's rules
+
+# Defaults; the config file (shell syntax) overrides them.
+CAM_IP=192.168.1.117
+# Order matters for `off`: consumers first, then the one process that talks to the camera.
+UNITS="roomsight-analyze.timer roomsight-capture.service camhub-go2rtc.service"
+[ -f "$CONF" ] && . "$CONF"
+
+DRY=0
+say() { echo "camlink: $*" >&2; }
+run() { if [ $DRY = 1 ]; then echo "would run: $*"; else "$@"; fi; }
+uctl() { systemctl --user "$@"; }
+# is-enabled/is-active print the state but exit non-zero for "disabled"/"inactive".
+ustate() { local o; o=$(systemctl --user "$1" "$2" 2>/dev/null); echo "${o:-missing}"; }
+
+blocked() { sudo -n nft list table inet $TABLE >/dev/null 2>&1; }
+
+do_off() {
+  local rc=0
+  mkdir -p "$STATE_DIR"
+  # Remember what was enabled/active so `on` restores that and nothing more. Only written
+  # when the link is up, so a second `off` cannot overwrite it with "everything off".
+  if ! blocked && [ $DRY = 0 ]; then
+    : > "$STATE"
+    for u in $UNITS; do
+      echo "$u $(ustate is-enabled "$u") $(ustate is-active "$u")" >> "$STATE"
+    done
+  fi
+  for u in $UNITS; do
+    uctl cat "$u" >/dev/null 2>&1 || continue
+    if [ $DRY = 1 ]; then run systemctl --user disable --now "$u"
+    else systemctl --user disable --now "$u" >/dev/null 2>&1 || { say "failed to stop $u"; rc=1; }; fi
+  done
+  if [ $DRY = 1 ]; then blocked || echo "would add nftables table inet $TABLE dropping ip daddr $CAM_IP"
+  elif ! blocked; then
+    sudo -n nft -f - <<NFT || { say "firewall block failed (sudo?)"; rc=1; }
+table inet $TABLE {
+  chain out {
+    type filter hook output priority 0; policy accept;
+    ip daddr $CAM_IP counter drop comment "camlink: archserver -> camera blocked"
+  }
+}
+NFT
+  fi
+  [ $DRY = 1 ] || status
+  return $rc
+}
+
+do_on() {
+  local rc=0
+  if blocked; then run sudo -n nft delete table inet $TABLE || { say "could not remove block"; rc=1; }; fi
+  if [ ! -f "$STATE" ]; then
+    say "no record of the state before 'off'; enabling all of: $UNITS"
+    for u in $UNITS; do echo "$u enabled active"; done > "$STATE.tmp"
+    src=$STATE.tmp
+  else
+    src=$STATE
+  fi
+  # Reverse order: the camera process first, then its consumers.
+  while read -r u en act; do
+    [ "$en" = missing ] && continue
+    [ "$en" = enabled ] && { run systemctl --user enable "$u" 2>/dev/null || rc=1; }
+    [ "$act" = active ] && { run systemctl --user start "$u" || { say "failed to start $u"; rc=1; }; }
+  done < <(tac "$src")
+  rm -f "$STATE.tmp"
+  [ $DRY = 1 ] || { sleep 2; status; }
+  return $rc
+}
+
+status() {
+  if blocked; then
+    local n; n=$(sudo -n nft list table inet $TABLE 2>/dev/null | grep -o 'packets [0-9]*' | head -1)
+    echo "link:     OFF (firewall drops all traffic to $CAM_IP; ${n:-packets ?} dropped)"
+  else
+    echo "link:     ON (no block)"
+  fi
+  for u in $UNITS; do
+    printf '  %-28s %-9s %s\n' "$u" "$(ustate is-enabled "$u")" "$(ustate is-active "$u")"
+  done
+  if ping -c 2 -W 1 -q "$CAM_IP" >/dev/null 2>&1; then echo "camera:   answers ping"
+  else echo "camera:   no ping reply$(blocked && echo ' (expected: blocked)')"; fi
+}
+
+cmd=${1:-}; [ "${2:-}" = --dry-run ] && DRY=1
+case $cmd in
+  off) do_off ;;
+  on) do_on ;;
+  status) status ;;
+  -h|--help|help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) say "usage: camlink off|on|status [--dry-run]"; exit 2 ;;
+esac

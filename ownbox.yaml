@@ -1,0 +1,15 @@
+schema: 1
+name: camlink
+description: Cut or restore archserver's link to the room camera on command.
+homepage: https://github.com/BogdanStamenovic/camlink
+tags: [camera, privacy, firewall, cli]
+install:
+  platforms: [linux]
+  setup:
+    linux: [./lifecycle.sh setup]
+  update:
+    linux: [./lifecycle.sh update]
+  remove:
+    linux: [./lifecycle.sh remove]
+command:
+  linux: ./camlink
